@@ -102,17 +102,14 @@ func processRepositoryJob(
 			case <-ticker.C:
 				if err := repo.RenewLease(heartbeatCtx, job.ID, job.Attempts); err !=
 					nil {
-					log.Printf(
-						"Worker %d erro ao renovar lease do job %d: %v",
-						workerID,
-						job.ID,
-						err,
-					)
-					//enviar o erro pelo canal heartbeatErr
-					//chamar cancelJob para interromper a goroutine
+					//hertbeatCtx.Err() para identificar so o contexto foi cancelado
+					//se heartbeat já foi cancelado encerrar a gouroutine sem reportar o erro
+					//se não, comunicar o erro por hertbeaterr, cancelar o processamento e retornar
+					if heartbeatCtx.Err() != nil {
+						return
+					}
 					heartbeatErr <- err
 					cancelJob()
-
 					return
 				}
 				log.Printf(
@@ -125,8 +122,38 @@ func processRepositoryJob(
 		}
 	}()
 
+	//função para parar o heartbeat
+	stopHeartbeat := func() {
+		cancelHeartbeat()
+		<-heartbeatDone
+	}
+	defer stopHeartbeat()
+
+	//select principal do worker
+	//espera 3 segundos e conclui o job
+	//se o job for cancelado, falha o job
+	//se o job for concluído, conclui o job
 	select {
 	case <-time.After(defaultWorkDuration):
+		stopHeartbeat()
+		//verificar se existe algum erro em hertbeatErr
+		select {
+		case err := <-heartbeatErr:
+			log.Printf("Worker %d erro do heartbeat: %v", workerID, err)
+			return
+		default:
+		}
+
+		if jobCtx.Err() != nil {
+			log.Printf(
+				"Worker %d cancelou job %d: %v",
+				workerID,
+				job.ID,
+				jobCtx.Err(),
+			)
+			return
+		}
+
 		if err := repo.Complete(ctx, job.ID, job.Attempts); err != nil {
 			log.Printf("Worker %d erro ao concluir job %d: %v", workerID, job.ID, err)
 			return
@@ -134,18 +161,16 @@ func processRepositoryJob(
 		log.Printf("Worker %d concluiu job %d (tarefa %d)", workerID, job.ID, label)
 
 	case <-jobCtx.Done():
-		// Contexto novo: jobCtx pode ter sido cancelado pelo worker ou pelo heartbeat,
-		// e nesse caso o contexto original não serve para o UPDATE.
+		stopHeartbeat()
+
 		failCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
 		select {
 		case err := <-heartbeatErr:
-			//Registar o erro e encerrar o processamento
 			log.Printf("Worker %d erro do heartbeat: %v", workerID, err)
 			return
 		default:
-			//Não existe erro pendente no canal.
 		}
 
 		if err := repo.Fail(failCtx, job.ID, jobCtx.Err().Error(), job.Attempts); err != nil {
